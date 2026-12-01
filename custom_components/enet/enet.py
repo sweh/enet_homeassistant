@@ -17,8 +17,35 @@ URL_TELEGRAM = URL_COM + "/app_telegrams"
 URL_SCENE = "/jsonrpc/visualization/app_scene"
 
 
+_SENSITIVE_KEYS = ("pass", "token", "cookie", "session", "secret", "auth", "credential")
+# Results of these methods are never logged, even at DEBUG level.
+_SENSITIVE_METHODS = ("userLogin", "setClientRole", "getAccount")
+
+
+def _redact(value):
+    """Return a copy of a JSON structure with credential-like fields masked."""
+    if isinstance(value, dict):
+        return {
+            k: "***"
+            if any(word in str(k).lower() for word in _SENSITIVE_KEYS)
+            else _redact(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    return value
+
+
 class AuthError(Exception):
     pass
+
+
+class EnetRequestError(Exception):
+    """Raised when the eNet server answers a request with an error."""
+
+
+class EnetCommandError(EnetRequestError):
+    """Raised when the eNet server rejects or fails to accept a command."""
 
 
 class EnetClient:
@@ -96,7 +123,7 @@ class EnetClient:
             "id": str(self._api_counter),
         }
         self._api_counter += 1
-        log.info("Requesting %s%s %s", self.baseurl, url, method)
+        log.debug("Requesting %s%s %s", self.baseurl, url, method)
         session = await self._get_session()
         async with session.post(f"{self.baseurl}{url}", json=req) as response:
             if get_raw:
@@ -111,15 +138,26 @@ class EnetClient:
 
             json_data = await response.json()
             if "error" in json_data:
-                e = "-> {} {} returned error: {}".format(url, method, json_data["error"])
-                print(json_data["error"])
+                error = _redact(json_data["error"])
+                e = "-> {} {} returned error: {}".format(url, method, error)
+                log.warning(
+                    "eNet server returned error for %s %s: %s", url, method, error
+                )
                 if json_data["error"]["code"] in (-29998, -29997):
                     raise (AuthError)
                 else:
-                    raise (Exception(e))
+                    raise EnetRequestError(e)
             else:
                 if self._debug_requests:
-                    print("-> {} {} returned: {}".format(url, method, json_data["result"]))
+                    if method in _SENSITIVE_METHODS:
+                        log.debug("-> %s %s returned (redacted)", url, method)
+                    else:
+                        log.debug(
+                            "-> %s %s returned: %s",
+                            url,
+                            method,
+                            _redact(json_data["result"]),
+                        )
             return json_data["result"]
 
     async def simple_login(self):
@@ -283,10 +321,10 @@ def Device(client, raw):
     """A factory creating a enet Actuator or Sensor depending on its type"""
     device_type = raw["typeID"]
     if device_type in known_actuators:
-        print("Actuator added: " + raw["typeID"])
+        log.debug("Actuator added: %s", raw["typeID"])
         return Actuator(client, raw)
     elif device_type in known_sensors:
-        print("Sensor added: " + raw["typeID"])
+        log.debug("Sensor added: %s", raw["typeID"])
         return Sensor(client, raw)
     else:
         log.warning(
@@ -321,15 +359,21 @@ class Sensor(BaseEnetDevice):
         self.create_channels()
 
     def create_channels(self):
-        print(
-            f"Enet Device {self.name} type {self.device_type} has the following channels:"
+        log.debug(
+            "Enet Device %s type %s has the following channels:",
+            self.name,
+            self.device_type,
         )
         for ccg, channel_config_group in enumerate(
             self._raw["deviceChannelConfigurationGroups"]
         ):
             for dc, device_channel in enumerate(channel_config_group["deviceChannels"]):
-                print(
-                    f"  ccg: {ccg} dc: {dc} Channel type: {device_channel['channelTypeID']} area: {device_channel['effectArea']}"
+                log.debug(
+                    "  ccg: %s dc: %s Channel type: %s area: %s",
+                    ccg,
+                    dc,
+                    device_channel["channelTypeID"],
+                    device_channel["effectArea"],
                 )
                 log.info(
                     "Device %s type %s channel %s type %s",
@@ -363,15 +407,21 @@ class Actuator(BaseEnetDevice):
         self.create_channels()
 
     def create_channels(self):
-        print(
-            f"Enet Device {self.name} type {self.device_type} has the following channels:"
+        log.debug(
+            "Enet Device %s type %s has the following channels:",
+            self.name,
+            self.device_type,
         )
         for ccg, channel_config_group in enumerate(
             self._raw["deviceChannelConfigurationGroups"]
         ):
             for dc, device_channel in enumerate(channel_config_group["deviceChannels"]):
-                print(
-                    f"  ccg: {ccg} dc: {dc} Channel type: {device_channel['channelTypeID']} area: {device_channel['effectArea']}"
+                log.debug(
+                    "  ccg: %s dc: %s Channel type: %s area: %s",
+                    ccg,
+                    dc,
+                    device_channel["channelTypeID"],
+                    device_channel["effectArea"],
                 )
                 log.info(
                     "Device %s type %s channel %s type %s",
@@ -449,8 +499,13 @@ class Channel:
                 self.state = value
             if main:
                 main_func = output_func
-                print(
-                    f"    odf: {odf} {type_id} value type: {value_type_id} value: {value} main: {main}"
+                log.debug(
+                    "    odf: %s %s value type: %s value: %s main: %s",
+                    odf,
+                    type_id,
+                    value_type_id,
+                    value,
+                    main,
                 )
 
         return main_func
@@ -464,7 +519,7 @@ class Channel:
             type_id = input_func["typeID"]
             main = config.get("control") == type_id
             if main:
-                print(f"    idf: {idf} type: {type_id} main: {main}")
+                log.debug("    idf: %s type: %s main: %s", idf, type_id, main)
                 main_func = input_func
         return main_func
 
@@ -475,9 +530,16 @@ class Channel:
         )
 
         value = current_value["currentValues"][0]["value"]
-        log.info("%s get_value() returned %s", self.name, value)
+        log.debug("%s get_value() returned %s", self.name, value)
         self._last_value = value
         return value
+
+    @property
+    def input_function_uid(self):
+        """UID of the input device function used to control this channel."""
+        if self._input_device_function is None:
+            return None
+        return self._input_device_function.get("uid")
 
     async def set_value(self, value):
         input_function = self._input_device_function["uid"]
@@ -491,9 +553,18 @@ class Channel:
             "values": [value_param],
         }
 
+        log.debug("set_value() %s", params)
+        result = await self.device.client.request(
+            URL_VIZ, "callInputDeviceFunction", params
+        )
+        # request() hands back the raw response object for HTTP errors
+        status = getattr(result, "status", None)
+        if isinstance(status, int) and status >= 400:
+            raise EnetCommandError(
+                f"callInputDeviceFunction failed with HTTP status {status}"
+            )
+        # Only remember the value once the server accepted the command.
         self.state = casted_value
-        print("set_value()", params)
-        await self.device.client.request(URL_VIZ, "callInputDeviceFunction", params)
 
     async def turn_off(self):
         log.info("%s turn_off()", self.name)

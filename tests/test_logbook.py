@@ -1,0 +1,152 @@
+"""Native Logbook attribution, using the real Recorder and Logbook components."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+from homeassistant.core import Context
+from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.components.recorder.common import (
+    async_wait_recording_done,
+)
+
+LIGHT_A = "light.light_room_a"
+
+
+@pytest.fixture(autouse=True)
+def _enable_custom_integrations(recorder_mock, enable_custom_integrations):
+    """Overrides conftest: the recorder must be set up before hass."""
+    yield
+
+
+@pytest.fixture
+async def logbook_env(hass, env):
+    hass.config.components.add("frontend")  # not installed; logbook only needs it present
+    assert await async_setup_component(hass, "logbook", {})
+    assert await async_setup_component(
+        hass,
+        "automation",
+        {
+            "automation": {
+                "alias": "Night off",
+                "id": "night_off",
+                "trigger": {"platform": "event", "event_type": "enet_test_trigger"},
+                "action": {
+                    "service": "light.turn_off",
+                    "target": {"entity_id": LIGHT_A},
+                },
+            }
+        },
+    )
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "lights_out": {
+                    "alias": "Lights out",
+                    "sequence": [
+                        {"service": "light.turn_off", "target": {"entity_id": LIGHT_A}}
+                    ],
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    # Light on, known to the recorder.
+    env.channels["light"].device_value = True
+    await env.poll()
+    return env
+
+
+async def logbook_entries(hass, hass_ws_client):
+    await async_wait_recording_done(hass)
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {
+            "id": 1,
+            "type": "logbook/get_events",
+            "start_time": (dt_util.utcnow() - timedelta(days=1)).isoformat(),
+            "end_time": (dt_util.utcnow() + timedelta(days=1)).isoformat(),
+            "entity_ids": [LIGHT_A],
+        }
+    )
+    response = await client.receive_json()
+    assert response["success"], response
+    return response["result"]
+
+
+def off_entries(entries):
+    return [e for e in entries if e["state"] == "off"]
+
+
+async def test_manual_service_call_resolves_to_user(
+    logbook_env, hass, hass_ws_client, uctx
+):
+    user_ctx = await uctx("Alice")
+    await hass.services.async_call(
+        "light", "turn_off", {"entity_id": LIGHT_A}, blocking=True, context=user_ctx
+    )
+    logbook_env.channels["light"].device_value = False
+    await logbook_env.poll()  # confirmed later by polling, after the context expired
+
+    (entry,) = off_entries(await logbook_entries(hass, hass_ws_client))
+    assert entry["context_user_id"] == user_ctx.user_id
+    assert entry["context_event_type"] == "call_service"
+    assert (entry["context_domain"], entry["context_service"]) == ("light", "turn_off")
+
+
+async def test_automation_run_resolves_to_automation(
+    logbook_env, hass, hass_ws_client, uctx
+):
+    user_ctx = await uctx("Alice")
+    hass.bus.async_fire("enet_test_trigger", context=user_ctx)
+    await hass.async_block_till_done()
+    logbook_env.channels["light"].device_value = False
+    await logbook_env.poll()
+
+    (entry,) = off_entries(await logbook_entries(hass, hass_ws_client))
+    assert entry["context_event_type"] == "automation_triggered"
+    assert entry["context_entity_id"] == "automation.night_off"
+    assert entry["context_name"] == "Night off"
+
+
+async def test_script_run_keeps_causal_chain(
+    logbook_env, hass, hass_ws_client, uctx
+):
+    user_ctx = await uctx("Alice")
+    await hass.services.async_call(
+        "script", "lights_out", {}, blocking=True, context=user_ctx
+    )
+    logbook_env.channels["light"].device_value = False
+    await logbook_env.poll()
+
+    (entry,) = off_entries(await logbook_entries(hass, hass_ws_client))
+    # The user's call of the script is the resolved cause of the light change.
+    assert entry["context_user_id"] == user_ctx.user_id
+    assert (entry["context_domain"], entry["context_service"]) == (
+        "script",
+        "lights_out",
+    )
+
+
+async def test_external_change_has_no_cause_and_no_duplicates(
+    logbook_env, hass, hass_ws_client, uctx
+):
+    user_ctx = await uctx("Alice")
+    await hass.services.async_call(
+        "light", "turn_off", {"entity_id": LIGHT_A}, blocking=True, context=user_ctx
+    )
+    channel = logbook_env.channels["light"]
+    channel.device_value = False
+    await logbook_env.poll()
+    channel.device_value = True  # wall switch
+    await logbook_env.poll()
+    await logbook_env.poll()  # repeated polling adds nothing
+    await logbook_env.poll()
+
+    entries = await logbook_entries(hass, hass_ws_client)
+    assert [e["state"] for e in entries] == ["on", "off", "on"]
+    assert entries[1]["context_user_id"] == user_ctx.user_id
+    assert not any(key.startswith("context_") for key in entries[2])

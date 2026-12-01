@@ -8,6 +8,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import DOMAIN
+from .command_tracking import (
+    EnetCommandTrackingMixin,
+    Observation,
+    moving_toward,
+    never_in_progress,
+)
 from .enet import EnetClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,7 +50,7 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class EnetLight(LightEntity):
+class EnetLight(EnetCommandTrackingMixin, LightEntity):
     """Representation of an eNet light/switch."""
 
     _attr_has_entity_name = True
@@ -71,9 +77,27 @@ class EnetLight(LightEntity):
             self._attr_color_mode = ColorMode.ONOFF
             self._attr_supported_color_modes = {ColorMode.ONOFF}
 
+    def _enet_snapshot(self) -> Observation | None:
+        if self._value is None:
+            return None
+        # The key mirrors the published state and brightness attribute.
+        return Observation(
+            (self.is_on, self.brightness), self._state_label(self._value), self._value
+        )
+
+    def _state_label(self, value: Any) -> str:
+        """Describe a raw eNet value as on/off (with brightness if dimmable)."""
+        if not value > 0:
+            return "off"
+        if self._is_dimmable:
+            return f"on({round(value)}%)"
+        return "on"
+
     async def async_update(self) -> None:
         """Fetch the current state."""
+        previous = self._enet_snapshot()
         self._value = await self._channel.get_value()
+        self._enet_handle_observation(previous, self._enet_snapshot())
 
     @property
     def brightness(self) -> int | None:
@@ -88,18 +112,43 @@ class EnetLight(LightEntity):
         """Return true if light is on."""
         return self._value is not None and self._value > 0
 
+    def _matcher(self, target: int):
+        """Build a predicate telling whether a polled value reflects a command."""
+        if target == 0:
+            # OFF only ever matches the actual OFF state.
+            return lambda value: value is not None and not value > 0
+        if not self._is_dimmable:
+            return lambda value: value is not None and value > 0
+        # ON never matches OFF; dimmers may round brightness slightly
+        # differently than we do, so allow +-2% around non-zero targets.
+        return lambda value: (
+            value is not None and value > 0 and abs(value - target) <= 2
+        )
+
+    async def _send(self, action: str, target: int) -> None:
+        if target == 0:
+            requested = "off"
+        else:
+            requested = f"on({target}%)" if self._is_dimmable else "on"
+        await self._enet_send_command(
+            action,
+            requested,
+            target,
+            self._matcher(target),
+            moving_toward(target) if self._is_dimmable else never_in_progress,
+        )
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the light."""
         if "brightness" in kwargs:
             brightness = kwargs["brightness"]
-            # Convert from 0-255 to 0-100
+            # Convert from 0-255 to 0-100; a non-zero brightness must not
+            # round down to 0, which would switch the light off.
             value = int(brightness * 100 / 255)
-            await self._channel.set_value(value)
+            await self._send("turn_on", max(1, value) if brightness > 0 else 0)
         else:
-            await self._channel.set_value(100)
-        self.async_write_ha_state()
+            await self._send("turn_on", 100)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the light."""
-        await self._channel.set_value(0)
-        self.async_write_ha_state()
+        await self._send("turn_off", 0)

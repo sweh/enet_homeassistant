@@ -9,6 +9,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import DOMAIN
+from .command_tracking import (
+    COVER_COMMAND_TIMEOUT,
+    EnetCommandTrackingMixin,
+    Observation,
+    moving_toward,
+)
 from .enet import EnetClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,11 +49,12 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class EnetCover(CoverEntity):
+class EnetCover(EnetCommandTrackingMixin, CoverEntity):
     """Representation of an eNet blinds/jalousie cover."""
 
     _attr_device_class = CoverDeviceClass.BLIND
     _attr_has_entity_name = True
+    _enet_command_timeout = COVER_COMMAND_TIMEOUT
 
     def __init__(self, client: EnetClient, channel: Any, name: str) -> None:
         """Initialize the cover."""
@@ -57,8 +64,14 @@ class EnetCover(CoverEntity):
         self._attr_unique_id = channel.uid
         self._position: int | None = None
 
+    def _enet_snapshot(self) -> Observation | None:
+        if self._position is None:
+            return None
+        return Observation(self._position, f"position={self._position}", self._position)
+
     async def async_update(self) -> None:
         """Fetch the current cover position."""
+        previous = self._enet_snapshot()
         value = await self._channel.get_value()
 
         try:
@@ -70,6 +83,17 @@ class EnetCover(CoverEntity):
         # eNet: 0=open, 100=closed
         # Home Assistant: 0=closed, 100=open
         self._position = 100 - max(0, min(100, enet_position))
+        self._enet_handle_observation(previous, self._enet_snapshot())
+
+    async def _send(self, action: str, position: int) -> None:
+        """Send a command; position uses the Home Assistant scale."""
+        await self._enet_send_command(
+            action,
+            f"position={position}",
+            100 - position,
+            lambda observed: observed == position,
+            moving_toward(position),
+        )
 
     @property
     def current_cover_position(self) -> int:
@@ -83,21 +107,16 @@ class EnetCover(CoverEntity):
 
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close the cover."""
-        await self._channel.set_value(100)
-        self.async_write_ha_state()
+        await self._send("close_cover", 0)
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""
-        await self._channel.set_value(0)
-        self.async_write_ha_state()
+        await self._send("open_cover", 100)
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         """Set cover to specific position."""
         position = kwargs.get("position", 0)
-        # Convert from HA (0=closed, 100=open) to eNet (0=open, 100=closed)
-        enet_value = 100 - position
-        await self._channel.set_value(enet_value)
-        self.async_write_ha_state()
+        await self._send("set_cover_position", position)
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
         """Stop the cover."""
