@@ -18,7 +18,12 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.enet import DOMAIN
-from custom_components.enet.enet import AuthError, EnetClient, EnetRequestError
+from custom_components.enet.enet import (
+    AuthError,
+    EnetClient,
+    EnetIdleTimeout,
+    EnetRequestError,
+)
 from custom_components.enet.sensor import parse_measurement
 
 ES = "dev-es1"
@@ -78,12 +83,17 @@ def energy_channel(codes=tuple(UID), no=1, prefix=""):
 
 
 class FakeServer:
+    script: list = []  # default requestEvents script, set by tests
+
     """Answers the JSON-RPC calls used by discovery and sensor polling."""
 
     def __init__(self, devices, values):
         self.devices = devices
         self.values = values
         self.reads = []
+        self.registrations = []
+        self.long_polls = 0
+        self.event_script = list(FakeServer.script)  # requestEvents outcomes
         self.overrides = {}  # function UID -> raw response or exception to raise
 
     def patched(self):
@@ -111,8 +121,15 @@ class FakeServer:
         if method == "getDevicesWithParameterFilter":
             return {"devices": self.devices}
         if method == "registerEventOutputDeviceFunctionCalled":
+            self.registrations.append(params["deviceFunctionUID"])
             return {}
         if method == "requestEvents":
+            self.long_polls += 1
+            if self.event_script:
+                step = self.event_script.pop(0)
+                if step == "idle":  # server timeout of an idle long poll (-29999)
+                    raise EnetIdleTimeout
+                raise step
             await asyncio.Event().wait()  # long poll that never delivers
         if method == "getCurrentValuesFromOutputDeviceFunction":
             uid = params["deviceFunctionUID"]
@@ -501,3 +518,77 @@ async def test_negative_illuminance_is_unknown(hass):
     server.values["f-lux"] = -5
     await refresh(hass, server, "sensor.light_level_cellar")
     assert hass.states.get("sensor.light_level_cellar").state == "unknown"
+
+
+async def _settle(n=200):
+    for _ in range(n):
+        await asyncio.sleep(0)
+
+
+async def _idle_stream(hass, es_devices, monkeypatch, script):
+    """Real client event loop against a server whose long polls time out idle."""
+    sleeps = []
+
+    async def fake_sleep(self, seconds):
+        sleeps.append(seconds)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(FakeServer, "script", script)
+    monkeypatch.setattr(EnetClient, "_sleep", fake_sleep)
+    server = FakeServer(es_devices, dict(FULL_VALUES))
+    entry = make_entry(hass)
+    patcher = server.patched()
+    patcher.start()
+    try:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        await _settle()
+        yield server, entry, sleeps
+    finally:
+        patcher.stop()
+
+
+async def test_idle_long_poll_timeouts_keep_push_healthy_and_polling_off(
+    hass, es_devices, monkeypatch
+):
+    """Hardware: every idle requestEvents ends after ~30 s with -29999."""
+    async for server, entry, sleeps in _idle_stream(
+        hass, es_devices, monkeypatch, ["idle"] * 4
+    ):
+        client = hass.data["enet"][entry.entry_id]
+        uid = UID["ABAE"]
+        assert server.long_polls == 5  # 4 idle timeouts, the 5th is waiting
+        assert server.registrations == [uid]  # registered once, never repeated
+        assert client.push_active(uid)  # healthy without a single real event
+        assert set(sleeps) == {1}  # no error back-off (2, 4, 6, ...)
+        assert client._login_generation == 1
+        # Initial synchronization, then polling is suppressed.
+        entity = hass.data["sensor"].get_entity("sensor.energy_cellar")
+        await refresh(hass, server, "sensor.energy_cellar")
+        reads = len(server.reads)
+        assert reads >= 1
+        for _ in range(3):
+            await refresh(hass, server, "sensor.energy_cellar")
+        assert len(server.reads) == reads
+        # The periodic five minute resync still works.
+        entity._last_read -= 301
+        await refresh(hass, server, "sensor.energy_cellar")
+        assert len(server.reads) == reads + 1
+        await refresh(hass, server, "sensor.energy_cellar")
+        assert len(server.reads) == reads + 1
+
+
+async def test_genuine_failure_activates_polling_fallback(
+    hass, es_devices, monkeypatch
+):
+    async for server, entry, sleeps in _idle_stream(
+        hass, es_devices, monkeypatch, ["idle", ConnectionError("down")]
+    ):
+        client = hass.data["enet"][entry.entry_id]
+        uid = UID["ABAE"]
+        assert not client.push_active(uid)  # the failure marks push unhealthy
+        assert 2 in sleeps  # error back-off applies to real failures
+        before = len(server.reads)
+        for _ in range(2):
+            await refresh(hass, server, "sensor.energy_cellar")
+        assert len(server.reads) == before + 2  # polling fallback is active

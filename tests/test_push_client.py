@@ -15,6 +15,8 @@ from custom_components.enet.enet import (
     STREAM_MAX_AGE,
     AuthError,
     EnetClient,
+    EnetIdleTimeout,
+    EnetRequestError,
 )
 
 PASSWORD = "hunter2-secret"
@@ -373,3 +375,124 @@ async def test_partial_login_is_not_an_established_session():
     client._do_request = failing
     assert await client.request("/x", "m", None) == {"ok": True}
     assert logins == [1]
+
+
+async def test_idle_timeouts_are_heartbeats_and_keep_everything(h, caplog):
+    got = await start(h, "u1")
+    await h.feed(HEARTBEAT)
+    registered_at = h.client.push_since("u1")
+    generation = h.client._login_generation
+    h.sleeps.clear()
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(3):
+            h.now += 30  # each idle long poll lasts ~30 s
+            await h.feed(EnetIdleTimeout())
+            assert h.client.push_active("u1")
+    assert h.client.push_since("u1") == registered_at  # no recovery resync
+    assert h.client._login_generation == generation
+    assert h.registrations() == ["u1"]  # registrations untouched
+    assert all(s != 2 and s < 5 for s in h.sleeps)  # no error back-off
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    await h.feed(batch(event("u1", True)))  # events still arrive afterwards
+    assert got["u1"] == [True]
+
+
+async def test_idle_timeout_refreshes_stream_health(h):
+    await start(h, "u1")
+    await h.feed(HEARTBEAT)
+    h.now += STREAM_MAX_AGE - 5
+    await h.feed(EnetIdleTimeout())
+    h.now += STREAM_MAX_AGE - 5  # stale without the refresh by the timeout
+    assert h.client.push_active("u1")
+
+
+async def test_instant_repeated_idle_timeouts_do_not_spin(h):
+    await start(h, "u1")
+    h.sleeps.clear()
+    for _ in range(5):
+        await h.feed(EnetIdleTimeout())  # clock does not advance: instant answers
+    assert len(h.sleeps) >= 5 and set(h.sleeps) == {1}
+
+
+async def test_genuine_failures_still_fall_back(h, caplog):
+    await start(h, "u1")
+    await h.feed(HEARTBEAT)
+    for error in (
+        EnetRequestError("other json-rpc error"),
+        AuthError(),
+        asyncio.TimeoutError(),
+        ConnectionError("down"),
+    ):
+        await h.feed(error)
+        assert not h.client.push_active("u1")
+        await h.feed(HEARTBEAT)  # recovery with re-registration
+        assert h.client.push_active("u1")
+    assert len(h.registrations("u1")) == 5
+
+
+class _Resp:
+    status = 200
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    async def json(self):
+        return self.payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+async def _raw_request(method, payload, caplog):
+    client = EnetClient("h", "u", "p")
+
+    class Session:
+        def post(self, url, json):
+            return _Resp(payload)
+
+    async def session():
+        return Session()
+
+    client._get_session = session
+    with caplog.at_level(logging.DEBUG):
+        return await client._do_request("/x", method, None)
+
+
+async def test_29999_is_idle_only_for_request_events(caplog):
+    payload = {"error": {"code": -29999, "message": "Service timeout"}}
+    with pytest.raises(EnetIdleTimeout):
+        await _raw_request("requestEvents", payload, caplog)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    caplog.clear()
+    with pytest.raises(EnetRequestError):
+        await _raw_request("getLocations", payload, caplog)
+    assert [r for r in caplog.records if r.levelno == logging.WARNING]
+    other = {"error": {"code": -1, "message": "boom"}}
+    with pytest.raises(EnetRequestError):
+        await _raw_request("requestEvents", other, caplog)
+
+
+async def test_idle_timeout_of_obsolete_session_is_not_healthy(h):
+    await start(h, "u1")
+    await h.feed(HEARTBEAT)
+
+    def relogin_then_idle():
+        h.client._login_generation += 1  # session changed during the long poll
+        raise EnetIdleTimeout
+
+    await h.feed(relogin_then_idle)
+    assert not h.client.push_active("u1")  # old-session answer proves nothing
+    await h.feed(HEARTBEAT)  # registered again in the new session
+    assert h.client.push_active("u1") and len(h.registrations("u1")) == 2
+
+
+async def test_http_error_response_is_a_failure(h):
+    await start(h, "u1")
+    await h.feed(HEARTBEAT)
+    await h.feed(object())  # what _do_request returns for HTTP status >= 400
+    assert not h.client.push_active("u1")
+    await h.feed(HEARTBEAT)
+    assert h.client.push_active("u1")

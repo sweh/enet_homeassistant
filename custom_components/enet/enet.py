@@ -55,6 +55,10 @@ class AuthError(Exception):
     pass
 
 
+class EnetIdleTimeout(Exception):
+    """requestEvents ended without events (JSON-RPC -29999, server timeout)."""
+
+
 class EnetRequestError(Exception):
     """Raised when the eNet server answers a request with an error."""
 
@@ -175,6 +179,17 @@ class EnetClient:
                 return response
 
             json_data = await response.json()
+            if (
+                "error" in json_data
+                and method == "requestEvents"
+                and isinstance(json_data["error"], dict)
+                and json_data["error"].get("code") == -29999
+            ):
+                # Real hardware ends an idle long poll after ~30 s this way
+                # (upstream clients treat it as a timeout as well). Only for
+                # requestEvents; -29999 of other methods stays an error.
+                log.debug("requestEvents ended without events (server timeout)")
+                raise EnetIdleTimeout
             if "error" in json_data:
                 error = _redact(json_data["error"])
                 e = "-> {} {} returned error: {}".format(url, method, error)
@@ -397,9 +412,12 @@ class EnetClient:
         """Register, then one bounded long poll. Returns True on a valid response."""
         await self._register_events()
         generation = self._login_generation
-        result = await asyncio.wait_for(
-            self.request(URL_VIZ, "requestEvents", None), self._long_poll_timeout
-        )
+        try:
+            result = await asyncio.wait_for(
+                self.request(URL_VIZ, "requestEvents", None), self._long_poll_timeout
+            )
+        except EnetIdleTimeout:
+            result = {"events": []}  # idle long poll: a valid heartbeat
         events = self._valid_events(result)
         if generation != self._login_generation:
             # A re-login happened during the long poll (possibly inside the
