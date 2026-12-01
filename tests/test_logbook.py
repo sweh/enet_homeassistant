@@ -150,3 +150,49 @@ async def test_external_change_has_no_cause_and_no_duplicates(
     assert [e["state"] for e in entries] == ["on", "off", "on"]
     assert entries[1]["context_user_id"] == user_ctx.user_id
     assert not any(key.startswith("context_") for key in entries[2])
+
+
+async def test_push_event_resolves_to_user(logbook_env, hass, hass_ws_client, uctx):
+    logbook_env.client.push_on = True
+    user_ctx = await uctx("Alice")
+    await hass.services.async_call(
+        "light", "turn_off", {"entity_id": LIGHT_A}, blocking=True, context=user_ctx
+    )
+    logbook_env.client.emit("out-l1", False)  # reported by the event stream
+    await hass.async_block_till_done()
+
+    (entry,) = off_entries(await logbook_entries(hass, hass_ws_client))
+    assert entry["context_user_id"] == user_ctx.user_id
+
+
+async def test_polling_fallback_without_event_resolves_to_user(
+    logbook_env, hass, hass_ws_client, uctx
+):
+    logbook_env.client.push_on = True  # healthy stream that never reports this change
+    user_ctx = await uctx("Alice")
+    await hass.services.async_call(
+        "light", "turn_off", {"entity_id": LIGHT_A}, blocking=True, context=user_ctx
+    )
+    logbook_env.channels["light"].device_value = False
+    await logbook_env.poll()  # the pending command keeps polling alive
+
+    (entry,) = off_entries(await logbook_entries(hass, hass_ws_client))
+    assert entry["context_user_id"] == user_ctx.user_id
+
+
+async def test_external_push_event_stays_unattributed(
+    logbook_env, hass, hass_ws_client, uctx
+):
+    logbook_env.client.push_on = True
+    user_ctx = await uctx("Alice")
+    await hass.services.async_call(
+        "light", "turn_off", {"entity_id": LIGHT_A}, blocking=True, context=user_ctx
+    )
+    logbook_env.client.emit("out-l1", False)
+    logbook_env.client.emit("out-l1", True)  # wall switch afterwards
+    await hass.async_block_till_done()
+
+    entries = await logbook_entries(hass, hass_ws_client)
+    assert [e["state"] for e in entries] == ["on", "off", "on"]
+    assert entries[1]["context_user_id"] == user_ctx.user_id
+    assert not any(key.startswith("context_") for key in entries[2])

@@ -210,6 +210,11 @@ class EnetCommandTrackingMixin:
                 action,
             )
 
+    def _enet_has_pending(self) -> bool:
+        """True while a command is unconfirmed (expiring stale ones first)."""
+        self._expire(self._clock())
+        return bool(self._pending_commands)
+
     def _discard(self, command: PendingCommand) -> None:
         if command in self._pending_commands:
             self._pending_commands.remove(command)

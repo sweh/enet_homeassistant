@@ -30,15 +30,27 @@ class FakeChannel:
         self.channel_type = channel_type
         self.has_brightness = brightness
         self.input_function_uid = f"fn-{uid}"
+        self.main_function_uid = f"out-{uid}"
         self.device_value = 0  # what the physical device currently reports
         self.auto_apply = False  # apply set_value immediately
         self.fail_with: Exception | None = None
         self.sent: list = []
         self.gate: asyncio.Event | None = None  # hold requests in flight
         self.entered = asyncio.Event()
+        self.reads = 0
+        self.read_gate: asyncio.Event | None = None  # hold polls in flight
+        self.read_entered = asyncio.Event()
+        self.read_error: Exception | None = None
 
     async def get_value(self):
-        return self.device_value
+        value = self.device_value  # the answer reflects the moment of the request
+        self.reads += 1
+        if self.read_gate is not None:
+            self.read_entered.set()
+            await self.read_gate.wait()
+        if self.read_error is not None:
+            raise self.read_error
+        return value
 
     async def set_value(self, value):
         self.entered.set()
@@ -61,9 +73,32 @@ class FakeClient:
     def __init__(self, devices):
         self._devices = devices
         self.closed = False
+        self.subs = {}
+        self.push_on = False  # tests switch push mode on explicitly
+        self.push_since_ts = 0.0  # when events became active (monotonic)
 
     async def simple_login(self):
         return None
+
+    def start_events(self, create_task=None):
+        pass
+
+    async def stop_events(self):
+        pass
+
+    def async_subscribe(self, function_uid, callback):
+        self.subs.setdefault(function_uid, []).append(callback)
+        return lambda: self.subs[function_uid].remove(callback)
+
+    def push_active(self, function_uid):
+        return self.push_on
+
+    def push_since(self, function_uid):
+        return self.push_since_ts if self.push_on else None
+
+    def emit(self, function_uid, value):
+        for cb in list(self.subs.get(function_uid, [])):
+            cb([{"value": value, "valueTypeID": "VT"}])
 
     async def get_devices(self):
         return self._devices

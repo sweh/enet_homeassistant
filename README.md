@@ -100,9 +100,23 @@ logger:
 
 At `info` you get one line per outgoing command and per state change. Routine polling, protocol payloads and unchanged states are only logged at `debug`; enable `custom_components.enet: debug` when you need to see the exact requests sent to the eNet server (credentials are never logged). Failures and timeouts are logged as `warning`.
 
+### Push updates (events) and polling
+
+The integration registers for eNet server events (`registerEventOutputDeviceFunctionCalled`) and receives them through the `requestEvents` long poll. Reported values are applied immediately, so state changes show up without waiting for the next poll.
+
+* **Long polling, not server connections.** The integration always opens the connection to the eNet server; the server never connects to Home Assistant.
+* **Requests.** Push *adds* registration requests (one per subscribed function) and a continuous `requestEvents` long poll, and *reduces* per-entity state polling: while events flow, an entity only does a full read every 5 minutes instead of every poll.
+* **Stream health.** Each `requestEvents` call is bounded to 60 s. A valid empty response counts as a heartbeat, so entities do not need to emit events. Push is considered healthy only while a valid response of the current login session is at most 90 s old. Invalid responses, errors, timeouts and re-logins mark push unhealthy, drop all registrations and trigger re-registration with bounded back-off; normal polling (30 s) resumes automatically.
+* **Resync after reconnect.** After a stream failure or session change, each entity does one fresh read before it suppresses polling again, so changes missed during an outage (also a stalled stream that recovers without re-login) are recovered without waiting for the 5-minute interval.
+* **Pending commands.** An entity with an unconfirmed command keeps polling normally, so the command is confirmed (or expires, 45 s lights / 90 s covers) even if the server sends no event. Once it is confirmed or discarded, push behaviour resumes.
+* **Stale polls.** A poll response that was overtaken by a push event during the request is discarded and does not count as a resync.
+* **Validation.** Push and polling use the same value validation. Malformed or out-of-range events (`null`, wrong type, NaN, infinity, invalid brightness/position, negative energy) are ignored without changing state or consuming command contexts; other events of the same batch are still processed. Invalid polled values show as `unknown` (never `0`), do not count as a resync, and are logged by type only, never by content. Negative illuminance is invalid. A login only counts as established once it completed fully; registrations of earlier sessions are never reused.
+
+**Unverified on real hardware:** whether `outputDeviceFunctionCalled` is a confirmed physical state or merely the echo of a call, whether wall switches and app changes produce events, whether events can carry partial values, `valueTypeID` semantics, whether the server serialises requests per session (a long poll could delay commands), and the `-29999` timeout behaviour. Event attribution is as conservative as polling attribution: an event arriving before the HTTP response of its own command is published without a cause. Please report logs (`custom_components.enet: debug`) if you see deviations.
+
 ### Outgoing commands vs. incoming state changes
 
-eNet devices are polled, so a command and its result are logged separately:
+Commands and their results (event or poll) are logged separately:
 
 ```text
 INFO  Outgoing eNet command: entity=light.light_room_a name='Light Room A' action=turn_off previous_state=on requested_state=off device_function_uid=b9ec1015-... context_id=01J... user_id=3f2a... parent_id=None
@@ -112,8 +126,8 @@ WARNING eNet command confirmation timed out: entity=light.light_room_a name='Lig
 WARNING eNet command failed: entity=... error=...
 ```
 
-* **Outgoing command** – Home Assistant asked the eNet server to change a device. The state is *not* changed optimistically; it only changes once a poll sees the device in the new state.
-* **Confirmed state change** – a poll observed exactly the state requested by one pending command. The state change keeps that command's context.
+* **Outgoing command** – Home Assistant asked the eNet server to change a device. The state is *not* changed optimistically; it only changes once an event or poll shows the device in the new state.
+* **Confirmed state change** – an event or poll observed exactly the state requested by one pending command. The state change keeps that command's context.
 * **Unsolicited state change** – the state changed and no pending command matches it. It is published without a cause. This does *not* prove that something outside Home Assistant did it; it only means Home Assistant could not tie it to one of its own commands.
 * **Ambiguous / unattributed state change** – several pending commands with different contexts match the observation (for example two users sending the same command, or an OFF/ON/OFF sequence with overlapping brightness targets), or the matching request had not been accepted by the server yet when the poll ran. The change is published with a fresh context and the candidates are listed in the log.
 * **Failed / cancelled** – the request was rejected or cancelled; its context is discarded and never applied to later changes.
@@ -135,10 +149,10 @@ If `user_id` and `parent_id` are both `None`, Home Assistant could not tell the 
 
 1. Find the time of the unexpected change in the Home Assistant Activity/Logbook.
 2. Look for an `Outgoing eNet command` shortly before the `Confirmed eNet state change` in the system log (*Settings → System → Logs*). The Logbook entry for the state change shows the same context, so the Logbook text ("triggered by user/automation/script ...") and the `context_id`/`user_id`/`parent_id` in the log describe the same action.
-3. If the log only shows `Unsolicited eNet state change` (and no outgoing command), the change most likely came from outside Home Assistant, and the Logbook will say "No cause was recorded". This is expected: wall switches, the eNet app and native eNet automations are invisible to Home Assistant, which only learns the new state by polling. It is not proof, though: a command that timed out or could not be matched looks the same.
+3. If the log only shows `Unsolicited eNet state change` (and no outgoing command), the change most likely came from outside Home Assistant, and the Logbook will say "No cause was recorded". This is expected: wall switches, the eNet app and native eNet automations are invisible to Home Assistant, which only learns the new state by events or polling. It is not proof, though: a command that timed out or could not be matched looks the same.
 4. If there is an outgoing command with `user_id=None` and a `parent_id`, follow the `parent_id` to the automation or script run that triggered it.
 
-Because confirmation happens on the next poll (lights 30 s, covers 15 s by default in Home Assistant), the state change may be recorded some seconds after the command (see `confirmation_delay_ms`). The original context is kept until then. If a device ends up in a state different from the requested one (for example somebody dimmed it differently meanwhile), the change is reported as unsolicited rather than guessed and the pending command is discarded.
+Because confirmation happens on the next event or poll (polling: lights 30 s, covers 15 s by default in Home Assistant), the state change may be recorded some seconds after the command (see `confirmation_delay_ms`). The original context is kept until then. If a device ends up in a state different from the requested one (for example somebody dimmed it differently meanwhile), the change is reported as unsolicited rather than guessed and the pending command is discarded.
 
 ### Running the tests
 

@@ -22,6 +22,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import DOMAIN
 from .enet import EnetClient
+from .push import INVALID, EnetPushMixin
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,7 +70,7 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class EnetLightSensor(SensorEntity):
+class EnetLightSensor(EnetPushMixin, SensorEntity):
     """Representation of an eNet light sensor."""
 
     _attr_device_class = SensorDeviceClass.ILLUMINANCE
@@ -83,13 +84,18 @@ class EnetLightSensor(SensorEntity):
         self._attr_name = name
         self._attr_unique_id = channel.uid
 
+    def _parse(self, raw: Any) -> Any:
+        value = parse_measurement(raw, allow_negative=False)
+        return INVALID if value is None else value
+
+    def _commit(self, value: Any) -> bool:
+        changed = value != self._attr_native_value
+        self._attr_native_value = value
+        return changed
+
     async def async_update(self) -> None:
-        """Fetch the current temperature."""
-        try:
-            value = await self._channel.get_value()
-            self._attr_native_value = float(value)
-        except (ValueError, TypeError):
-            self._attr_native_value = None
+        """Fetch the current value (skipped while push events keep it current)."""
+        await self._poll(self._channel.get_value)
 
 
 def parse_measurement(value: Any, allow_negative: bool) -> float | None:
@@ -109,7 +115,7 @@ def parse_measurement(value: Any, allow_negative: bool) -> float | None:
     return number
 
 
-class EnetElectricalSensor(SensorEntity):
+class EnetElectricalSensor(EnetPushMixin, SensorEntity):
     """One measurement (output device function) of an eNet energy sensor channel.
 
     The unit is the one declared by the eNet value type of the function
@@ -134,20 +140,23 @@ class EnetElectricalSensor(SensorEntity):
             if self.legacy_unique_id
             else f"{channel.uid}-{self.function_type}"
         )
-        self._invalid_logged = False
+
+    def _push_function_uids(self) -> list[str]:
+        uid = self._channel.output_function_uid(self.function_type)
+        return [uid] if uid else []
+
+    def _parse(self, raw: Any) -> Any:
+        value = parse_measurement(raw, self.allow_negative)
+        return INVALID if value is None else value
+
+    def _commit(self, value: Any) -> bool:
+        changed = value != self._attr_native_value
+        self._attr_native_value = value
+        return changed
 
     async def async_update(self) -> None:
-        """Fetch the current value."""
-        raw = await self._channel.get_function_value(self.function_type)
-        value = parse_measurement(raw, self.allow_negative)
-        if value is None and not self._invalid_logged:
-            self._invalid_logged = True
-            _LOGGER.warning(
-                "Ignoring invalid %s value %r for %s", self.function_type, raw, self.entity_id
-            )
-        elif value is not None:
-            self._invalid_logged = False
-        self._attr_native_value = value
+        """Fetch the current value (skipped while push events keep it current)."""
+        await self._poll(lambda: self._channel.get_function_value(self.function_type))
 
 
 class EnetEnergySensor(EnetElectricalSensor):
@@ -238,7 +247,7 @@ ENERGY_SENSOR_CLASSES = (
 )
 
 
-class EnetTemperatureSensor(SensorEntity):
+class EnetTemperatureSensor(EnetPushMixin, SensorEntity):
     """Representation of an eNet temperature sensor."""
 
     _attr_device_class = SensorDeviceClass.TEMPERATURE
@@ -252,10 +261,15 @@ class EnetTemperatureSensor(SensorEntity):
         self._attr_name = name
         self._attr_unique_id = channel.uid
 
+    def _parse(self, raw: Any) -> Any:
+        value = parse_measurement(raw, allow_negative=True)
+        return INVALID if value is None else value
+
+    def _commit(self, value: Any) -> bool:
+        changed = value != self._attr_native_value
+        self._attr_native_value = value
+        return changed
+
     async def async_update(self) -> None:
-        """Fetch the current temperature."""
-        try:
-            value = await self._channel.get_value()
-            self._attr_native_value = float(value)
-        except (ValueError, TypeError):
-            self._attr_native_value = None
+        """Fetch the current value (skipped while push events keep it current)."""
+        await self._poll(self._channel.get_value)

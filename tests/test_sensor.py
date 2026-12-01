@@ -7,6 +7,7 @@ Values and units have NOT been captured from a real Gira 547100/547202.
 """
 from __future__ import annotations
 
+import asyncio
 import math
 from unittest.mock import patch
 
@@ -109,15 +110,23 @@ class FakeServer:
             }
         if method == "getDevicesWithParameterFilter":
             return {"devices": self.devices}
+        if method == "registerEventOutputDeviceFunctionCalled":
+            return {}
+        if method == "requestEvents":
+            await asyncio.Event().wait()  # long poll that never delivers
         if method == "getCurrentValuesFromOutputDeviceFunction":
             uid = params["deviceFunctionUID"]
             self.reads.append(uid)
             override = self.overrides.get(uid)
+            response = {"currentValues": [{"valueTypeID": "VT", "value": self.values[uid]}]}
+            if getattr(self, "gate", None) is not None:  # answer reflects request time
+                self.entered.set()
+                await self.gate.wait()
             if isinstance(override, Exception):
                 raise override
             if uid in self.overrides:
                 return override
-            return {"currentValues": [{"valueTypeID": "VT", "value": self.values[uid]}]}
+            return response
         raise AssertionError(f"unexpected call {method}")
 
 
@@ -441,3 +450,54 @@ async def test_es4r_four_channels_have_no_collisions(hass):
             raw = no * 1000 + list(UID).index(code)
             scale = {"VOLT": 1000, "CURR": 1000}.get(code, 1)
             assert float(state.state) == pytest.approx(raw / scale), (no, code)
+
+
+async def test_energy_sensor_updates_from_push_event(hass, es_devices):
+    server, entry = await setup_integration(hass, es_devices, dict(FULL_VALUES))
+    client = hass.data["enet"][entry.entry_id]
+
+    def push(value):
+        client._dispatch_events(
+            {"events": [{"event": "outputDeviceFunctionCalled", "eventData": {
+                "deviceFunctionUID": UID["ABAE"],
+                "values": [{"value": value, "valueTypeID": "VT_ENERGY"}]}}]}
+        )
+
+    push(12400)
+    await hass.async_block_till_done()
+    assert float(hass.states.get("sensor.energy_cellar").state) == 12400
+    # An unusable event is ignored; only an authoritative read may make it unknown.
+    for bad in (None, "x", float("nan"), float("inf"), -5, True):
+        push(bad)
+    await hass.async_block_till_done()
+    assert float(hass.states.get("sensor.energy_cellar").state) == 12400
+
+
+async def test_stale_poll_does_not_overwrite_push(hass, es_devices):
+    server, entry = await setup_integration(hass, es_devices, dict(FULL_VALUES))
+    client = hass.data["enet"][entry.entry_id]
+    server.gate = asyncio.Event()
+    server.entered = asyncio.Event()
+    poll = asyncio.ensure_future(refresh(hass, server, "sensor.energy_cellar"))
+    await asyncio.wait_for(server.entered.wait(), 5)  # poll holds the old 12345
+    client._dispatch_events(
+        {"events": [{"event": "outputDeviceFunctionCalled", "eventData": {
+            "deviceFunctionUID": UID["ABAE"], "values": [{"value": 12500}]}}]}
+    )
+    await hass.async_block_till_done()
+    assert float(hass.states.get("sensor.energy_cellar").state) == 12500
+    server.gate.set()
+    await poll
+    assert float(hass.states.get("sensor.energy_cellar").state) == 12500
+
+
+async def test_negative_illuminance_is_unknown(hass):
+    devices = [
+        _single("dev-lux", "DVT_SF1S", "CT_1F18", "Outdoor",
+                "FT_INThScS.CAVTH1", "f-lux", 300),
+    ]
+    server, _ = await setup_integration(hass, devices, {"f-lux": 300})
+    assert float(hass.states.get("sensor.light_level_cellar").state) == 300
+    server.values["f-lux"] = -5
+    await refresh(hass, server, "sensor.light_level_cellar")
+    assert hass.states.get("sensor.light_level_cellar").state == "unknown"

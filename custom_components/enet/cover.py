@@ -1,5 +1,6 @@
 """Support for eNet Smart Home cover devices (blinds/jalousies)."""
 import logging
+import math
 from typing import Any
 
 from homeassistant.components.cover import CoverEntity, CoverDeviceClass
@@ -16,6 +17,7 @@ from .command_tracking import (
     moving_toward,
 )
 from .enet import EnetClient
+from .push import INVALID, EnetPushMixin
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,7 +51,7 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class EnetCover(EnetCommandTrackingMixin, CoverEntity):
+class EnetCover(EnetPushMixin, EnetCommandTrackingMixin, CoverEntity):
     """Representation of an eNet blinds/jalousie cover."""
 
     _attr_device_class = CoverDeviceClass.BLIND
@@ -69,21 +71,28 @@ class EnetCover(EnetCommandTrackingMixin, CoverEntity):
             return None
         return Observation(self._position, f"position={self._position}", self._position)
 
-    async def async_update(self) -> None:
-        """Fetch the current cover position."""
+    def _parse(self, raw: Any) -> Any:
+        """Validate an eNet position (0=open, 100=closed); returns the HA position."""
+        if (
+            isinstance(raw, (int, float))
+            and not isinstance(raw, bool)
+            and math.isfinite(raw)
+            and 0 <= raw <= 100
+        ):
+            return 100 - int(raw)  # Home Assistant: 0=closed, 100=open
+        return INVALID
+
+    def _commit(self, value: Any) -> bool:
         previous = self._enet_snapshot()
-        value = await self._channel.get_value()
+        self._position = value
+        new = self._enet_snapshot()
+        if new is not None:
+            self._enet_handle_observation(previous, new)
+        return (previous.key if previous else None) != (new.key if new else None)
 
-        try:
-            enet_position = int(value)
-        except (TypeError, ValueError):
-            self._position = None
-            return
-
-        # eNet: 0=open, 100=closed
-        # Home Assistant: 0=closed, 100=open
-        self._position = 100 - max(0, min(100, enet_position))
-        self._enet_handle_observation(previous, self._enet_snapshot())
+    async def async_update(self) -> None:
+        """Fetch the current cover position (skipped while push keeps it current)."""
+        await self._poll(self._channel.get_value)
 
     async def _send(self, action: str, position: int) -> None:
         """Send a command; position uses the Home Assistant scale."""

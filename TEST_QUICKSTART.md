@@ -44,7 +44,8 @@ See **[TESTING.md](TESTING.md)** for detailed instructions on:
 | `custom_components/enet/cover.py` | Window covering (blind) support |
 | `custom_components/enet/light.py` | Light/dimmer support |
 | `custom_components/enet/sensor.py` | Sensor support (light, temp) |
-| `custom_components/enet/enet.py` | eNet client library |
+| `custom_components/enet/enet.py` | eNet client library (incl. event stream) |
+| `custom_components/enet/push.py` | Push (event) handling shared by all entities |
 | `custom_components/enet/manifest.json` | HA integration metadata |
 | `custom_components/enet/hacs.json` | HACS compatibility |
 | `test_integration.py` | Automated validation tests |
@@ -74,6 +75,7 @@ See **[TESTING.md](TESTING.md)** for detailed instructions on:
 - ✅ Cover controls (open/close/position)
 - ✅ Light controls (on/off/brightness)
 - ✅ Sensor readings (illuminance, temperature)
+- ⚠️ Push events (`requestEvents`): protocol-fixture tests only (stream health, re-login, resync, invalid events, Logbook attribution); event semantics for wall switches/app changes, echo vs. physical state and request serialisation are not verified on real hardware
 - ⚠️ Energy sensor readings: covered by automated protocol-fixture tests (DVT_ES1M, DVT_ES1Z, DVT_ES4R) only; not verified on real Gira hardware
 - ✅ Entity discovery
 - ✅ State persistence

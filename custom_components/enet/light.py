@@ -1,5 +1,6 @@
 """Support for eNet Smart Home light entities."""
 import logging
+import math
 from typing import Any
 
 from homeassistant.components.light import LightEntity, ColorMode
@@ -15,6 +16,7 @@ from .command_tracking import (
     never_in_progress,
 )
 from .enet import EnetClient
+from .push import INVALID, EnetPushMixin
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -50,7 +52,7 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class EnetLight(EnetCommandTrackingMixin, LightEntity):
+class EnetLight(EnetPushMixin, EnetCommandTrackingMixin, LightEntity):
     """Representation of an eNet light/switch."""
 
     _attr_has_entity_name = True
@@ -93,11 +95,25 @@ class EnetLight(EnetCommandTrackingMixin, LightEntity):
             return f"on({round(value)}%)"
         return "on"
 
-    async def async_update(self) -> None:
-        """Fetch the current state."""
+    def _parse(self, raw: Any) -> Any:
+        """Validate a raw eNet value; returns 0-100 or INVALID."""
+        if isinstance(raw, bool):
+            return 100 if raw else 0
+        if isinstance(raw, (int, float)) and math.isfinite(raw) and 0 <= raw <= 100:
+            return raw
+        return INVALID
+
+    def _commit(self, value: Any) -> bool:
         previous = self._enet_snapshot()
-        self._value = await self._channel.get_value()
-        self._enet_handle_observation(previous, self._enet_snapshot())
+        self._value = value
+        new = self._enet_snapshot()
+        if new is not None:
+            self._enet_handle_observation(previous, new)
+        return (previous.key if previous else None) != (new.key if new else None)
+
+    async def async_update(self) -> None:
+        """Fetch the current state (skipped while push events keep it current)."""
+        await self._poll(self._channel.get_value)
 
     @property
     def brightness(self) -> int | None:
