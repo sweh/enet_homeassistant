@@ -74,6 +74,7 @@ See **[TESTING.md](TESTING.md)** for detailed instructions on:
 - ✅ Cover controls (open/close/position)
 - ✅ Light controls (on/off/brightness)
 - ✅ Sensor readings (illuminance, temperature)
+- ⚠️ Energy sensor readings: covered by automated protocol-fixture tests (DVT_ES1M, DVT_ES1Z, DVT_ES4R) only; not verified on real Gira hardware
 - ✅ Entity discovery
 - ✅ State persistence
 
@@ -109,7 +110,8 @@ curl -X POST http://localhost:5000/jsonrpc/management \
 | Dimmer | DVT_DA1M, etc | CT_1F02 | Light (brightness) |
 | Switch | DVT_SJA1, etc | CT_1F01 | Light |
 | Light Sensor | DVT_SF1S | CT_1F18 | Sensor (illuminance) |
-| Temp Sensor | DVT_WS*, etc | CT_1F19, CT_TADO_* | Sensor (temperature) |
+| Temp Sensor | DVT_TADO | CT_TADO_* | Sensor (temperature) |
+| Energy Sensor (protocol docs only, not hardware-tested) | DVT_ES1M (547100), DVT_ES1Z (547202), DVT_ES4R | CT_1F19 | Sensors: energy (default), power, reactive power, apparent power, voltage, current (disabled by default) |
 
 ## 🚀 Deployment
 

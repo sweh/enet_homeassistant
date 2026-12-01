@@ -466,6 +466,7 @@ class Channel:
         self.device = device
         self.channel = raw_channel
         self.has_brightness = False
+        self._malformed_logged = set()
         self.uid = f"{self.device.uid}-{self.channel['no']}"
         self.channel_type = self.channel["channelTypeID"]
         self._output_device_function = self._find_output_function()
@@ -522,6 +523,40 @@ class Channel:
                 log.debug("    idf: %s type: %s main: %s", idf, type_id, main)
                 main_func = input_func
         return main_func
+
+    def output_function_uid(self, type_id):
+        """UID of the output device function with the given typeID, or None."""
+        for output_func in self.channel.get("outputDeviceFunctions", []):
+            if output_func.get("typeID") == type_id:
+                return output_func.get("uid")
+        return None
+
+    async def get_function_value(self, type_id):
+        """Read the current value of one output device function of this channel."""
+        uid = self.output_function_uid(type_id)
+        if uid is None:
+            return None
+        current_value = await self.device.client.request(
+            URL_VIZ, "getCurrentValuesFromOutputDeviceFunction", {"deviceFunctionUID": uid}
+        )
+        # Transport, authentication and JSON-RPC errors are raised by request().
+        # A well-formed reply without a usable value means "no measurement".
+        try:
+            first = current_value["currentValues"][0]
+            value = first["value"]
+            value_type = first.get("valueTypeID")
+        except (KeyError, IndexError, TypeError, AttributeError):
+            if type_id not in self._malformed_logged:
+                self._malformed_logged.add(type_id)
+                log.warning(
+                    "%s %s: response has no usable currentValues, ignoring",
+                    self.name,
+                    type_id,
+                )
+            return None
+        self._malformed_logged.discard(type_id)
+        log.debug("%s %s returned %s (%s)", self.name, type_id, value, value_type)
+        return value
 
     async def get_value(self):
         params = {"deviceFunctionUID": self._output_device_function["uid"]}

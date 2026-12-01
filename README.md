@@ -7,6 +7,7 @@ This integration allows you to control and monitor:
 * Lights and dimmers
 * Light sensors
 * Temperature sensors
+* Energy sensors (see [Energy sensors](#energy-sensors-gira-547100-547202-547300))
 
 ## Installation
 
@@ -48,6 +49,41 @@ Add your eNet server to Home Assistant:
 ### Sensors
 * Light sensors (illuminance)
 * Temperature sensors
+* Energy sensors (see below)
+
+### Energy sensors (Gira 547100, 547202, 547300)
+
+Channel type `CT_1F19` of the eNet energy sensors (`DVT_ES1M`, `DVT_ES1Z`, `DVT_ES4R`) is an energy meter, not a temperature sensor. Each output function of the channel becomes one sensor:
+
+| Measurement | Protocol function | Protocol unit | Home Assistant | Enabled by default |
+|---|---|---|---|---|
+| Active energy | `FT_INES.ABAE` | Wh | `energy`, `total_increasing`, Wh | yes |
+| Active power | `FT_INES.ACPW` | W | `power`, `measurement`, W | no |
+| Reactive power | `FT_INES.REPW` | var | `reactive_power`, `measurement`, var | no |
+| Apparent power | `FT_INES.APPW` | VA | `apparent_power`, `measurement`, VA | no |
+| Voltage | `FT_INES.VOLT` | mV | `voltage`, `measurement`, shown as V | no |
+| Current | `FT_INES.CURR` | mA | `current`, `measurement`, shown as A | no |
+
+**Verification status.** Function identifiers and units come from the eNet server's published type definitions (device function types and value types) and agree with the independent integration [mnordseth/enet-homeassistant](https://github.com/mnordseth/enet-homeassistant). They have **not** been verified against a real Gira 547100 / 547202 by the maintainer, so none of the measurements is hardware-tested yet; support is based on protocol documentation only. Not yet confirmed on real hardware: the actual values and units returned, whether the energy counter is monotonic (the protocol allows negative values; negative energy readings are ignored), meter-reset behaviour, and which functions each model actually reports. The 5473 00 (`DVT_ES4R`) is discovered the same way but is also unverified.
+
+Only the energy sensor is enabled by default (unless a channel has no energy counter, see below), so there is one request per poll as before. Every additional measurement needs its own request (the protocol reads one function at a time), so enable them in the entity settings only if you need them. A response without a usable value, and invalid values (`null`, non-numeric, NaN, infinity, negative energy), are shown as `unknown` and never as `0`, so they cannot look like a meter reset in long-term statistics. Communication and server errors are logged by Home Assistant and keep the last reading instead of inventing one. If a channel provides active power but no active energy, the active power sensor is enabled by default; choices you made in the entity registry are never overridden.
+
+**Upgrading from 2.0.0.** The meter was previously created as a temperature sensor with the unit °C. That unit was incorrect. Its unique ID is unchanged, so Home Assistant keeps the same entity: the entity ID (for example `sensor.temperature_<room>`) and a customised name are preserved, and nothing is deleted. Recorded history and long-term statistics of this entity are **not** converted or deleted automatically, and the old values must not be converted from °C to Wh. Manual options:
+
+* Rename the entity ID to `energy_<room>` if you want (Settings → Entities → entity settings).
+* Clear a unit override (°C) that you may have set in the entity settings.
+* Because unit and state class changed, Home Assistant is expected to flag the old statistics as incompatible (Developer tools → Statistics). How Home Assistant's statistics tools behave for this case has **not** been tested with this integration. Keep the old statistics, remove them yourself there, or, if the old history is unimportant, delete the entity and let it be re-created (this starts a new history).
+* Use the entity in the Energy dashboard only once the statistics situation is settled.
+
+The upgrade behaviour (same registry entry and entity ID, new device class and unit) is covered by an automated test; the statistics handling is not.
+
+**Test status.** All of the above is covered by automated protocol-fixture tests only, not by real devices:
+
+| Model | Device type | Status |
+|---|---|---|
+| Gira 547100 (1-gang Mini) | `DVT_ES1M` | all six measurements covered by protocol-fixture tests; no real hardware verification |
+| Gira 547202 (1-gang intermediate plug) | `DVT_ES1Z` | same as above |
+| Gira 547300 (4-gang rail mount) | `DVT_ES4R` | four-channel discovery without ID collisions covered by protocol-fixture tests; no real hardware verification |
 
 ## Troubleshooting
 
