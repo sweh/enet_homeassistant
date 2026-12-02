@@ -7,11 +7,13 @@ import pytest
 from homeassistant.core import Context
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
 LIGHT_A = "light.light_room_a"
+COVER = "cover.jalousie_blind"
 
 
 @pytest.fixture(autouse=True)
@@ -60,7 +62,7 @@ async def logbook_env(hass, env):
     return env
 
 
-async def logbook_entries(hass, hass_ws_client):
+async def logbook_entries(hass, hass_ws_client, entity_id=LIGHT_A):
     await async_wait_recording_done(hass)
     client = await hass_ws_client(hass)
     await client.send_json(
@@ -69,7 +71,7 @@ async def logbook_entries(hass, hass_ws_client):
             "type": "logbook/get_events",
             "start_time": (dt_util.utcnow() - timedelta(days=1)).isoformat(),
             "end_time": (dt_util.utcnow() + timedelta(days=1)).isoformat(),
-            "entity_ids": [LIGHT_A],
+            "entity_ids": [entity_id],
         }
     )
     response = await client.receive_json()
@@ -196,3 +198,72 @@ async def test_external_push_event_stays_unattributed(
     assert [e["state"] for e in entries] == ["on", "off", "on"]
     assert entries[1]["context_user_id"] == user_ctx.user_id
     assert not any(key.startswith("context_") for key in entries[2])
+
+
+async def cover_at(env, position):
+    env.channels["cover"].device_value = 100 - position
+    await env.poll()
+    env.client.push_on = True
+
+
+async def cover_push(env, position):
+    env.channels["cover"].device_value = 100 - position
+    env.client.emit("out-c1", 100 - position)
+    await env.hass.async_block_till_done()
+
+
+async def test_cover_movement_between_partial_positions_is_logged(
+    logbook_env, hass, hass_ws_client, uctx
+):
+    await cover_at(logbook_env, 55)
+    user_ctx = await uctx("Alice")
+    await hass.services.async_call(
+        "cover",
+        "set_cover_position",
+        {"entity_id": COVER, "position": 85},
+        blocking=True,
+        context=user_ctx,
+    )
+    for position in (70, 85):
+        await cover_push(logbook_env, position)
+
+    # Both ends are partial positions: only the movement state reveals it.
+    entries = await logbook_entries(hass, hass_ws_client, COVER)
+    assert [e["state"] for e in entries] == ["opening", "open"]
+    assert all(e["context_user_id"] == user_ctx.user_id for e in entries)
+
+
+async def test_cover_partial_to_partial_stop_is_logged_without_cause(
+    logbook_env, hass, hass_ws_client, uctx
+):
+    await cover_at(logbook_env, 80)
+    await hass.services.async_call(
+        "cover",
+        "set_cover_position",
+        {"entity_id": COVER, "position": 30},
+        blocking=True,
+        context=await uctx("Alice"),
+    )
+    await cover_push(logbook_env, 60)
+    await cover_push(logbook_env, 45)  # stopped here by a wall switch
+    logbook_env.freezer.tick(timedelta(seconds=11))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+
+    entries = await logbook_entries(hass, hass_ws_client, COVER)
+    assert [e["state"] for e in entries] == ["closing", "open"]
+    assert entries[0]["context_user_id"] is not None
+    # Inferred end of movement: never attributed to the earlier command.
+    assert not any(key.startswith("context_") for key in entries[1])
+
+
+async def test_external_cover_movement_stays_unattributed(
+    logbook_env, hass, hass_ws_client
+):
+    await cover_at(logbook_env, 20)
+    for position in (40, 60, 100):
+        await cover_push(logbook_env, position)
+
+    entries = await logbook_entries(hass, hass_ws_client, COVER)
+    assert [e["state"] for e in entries] == ["opening", "open"]
+    assert not any(key.startswith("context_") for e in entries for key in e)

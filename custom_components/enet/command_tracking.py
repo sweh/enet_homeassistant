@@ -19,7 +19,7 @@ import enum
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from homeassistant.core import Context
@@ -51,6 +51,27 @@ class Observation:
     raw: Any  # value handed to the command matchers
 
 
+class Outcome(enum.Enum):
+    """How an observation relates to the pending commands."""
+
+    UNCHANGED = "unchanged"
+    CONFIRMED = "confirmed"  # one command attributed, its target was reached
+    MATCHED_UNATTRIBUTED = "matched_unattributed"  # target reached, cause unclear
+    PROGRESS = "progress"  # on the way to at least one pending target
+    UNSOLICITED = "unsolicited"  # no pending command explains the change
+
+
+@dataclass
+class HandledObservation:
+    """Result of ``_enet_handle_observation``."""
+
+    outcome: Outcome
+    command: PendingCommand | None = None  # CONFIRMED: the attributed command
+    # PROGRESS: commands that stay pending because the change is on the way
+    # to their target.
+    candidates: list[PendingCommand] = field(default_factory=list)
+
+
 @dataclass(eq=False)
 class PendingCommand:
     """A command sent to the eNet server that is not yet confirmed."""
@@ -66,6 +87,9 @@ class PendingCommand:
     # The device already reported the requested state and nothing else was
     # in flight when the command was issued: it may be a no-op.
     noop_candidate: bool = False
+    # Issued while the entity already observed a movement: that movement
+    # cannot have been caused by this command.
+    moving_at_issue: bool = False
 
 
 def moving_toward(target: Any) -> Callable[[Any, Any], bool]:
@@ -114,6 +138,13 @@ class EnetCommandTrackingMixin:
         """Current published state of the entity, or None if unknown."""
         raise NotImplementedError
 
+    def _enet_movement_active(self) -> bool:
+        """True while the entity observes a movement (covers override this)."""
+        return False
+
+    def _enet_command_issued(self, command: PendingCommand) -> None:
+        """Hook called synchronously for every new command."""
+
     @property
     def _pending_commands(self) -> list[PendingCommand]:
         pending = self.__dict__.get("_enet_pending")
@@ -149,8 +180,10 @@ class EnetCommandTrackingMixin:
             context=context,
             created=now,
             noop_candidate=bool(snapshot) and not pending and matches(snapshot.raw),
+            moving_at_issue=self._enet_movement_active(),
         )
         pending.append(command)
+        self._enet_command_issued(command)
         while len(pending) > MAX_PENDING_COMMANDS:
             dropped = pending.pop(0)
             _LOGGER.warning(
@@ -231,9 +264,29 @@ class EnetCommandTrackingMixin:
                 context_fields(command.context),
             )
 
+    def _enet_drop_commands_until(self, moment: float) -> None:
+        """Forget unconfirmed commands issued at or before ``moment``.
+
+        Used when an observed movement ended without confirming them, so
+        their context cannot leak into a later, unrelated movement. Commands
+        still in flight are dropped too: when their request finishes they
+        find themselves settled and are never attributable.
+        """
+        pending = self._pending_commands
+        for command in [c for c in pending if c.created <= moment]:
+            pending.remove(command)
+            _LOGGER.debug(
+                "Discarding eNet command not confirmed by the ended movement: "
+                "%s action=%s requested_state=%s %s",
+                self._log_name(),
+                command.action,
+                command.requested_state,
+                context_fields(command.context),
+            )
+
     def _enet_handle_observation(
         self, previous: Observation | None, new: Observation
-    ) -> None:
+    ) -> HandledObservation:
         """Correlate a polled state with pending commands.
 
         Must be called from ``async_update`` with no ``await`` between this
@@ -247,12 +300,11 @@ class EnetCommandTrackingMixin:
 
         if previous is None or previous.key == new.key:
             self._handle_unchanged(new)
-            return
+            return HandledObservation(Outcome.UNCHANGED)
 
         matched = [c for c in pending if c.matches(new.raw)]
         if not matched:
-            self._handle_unmatched(previous, new)
-            return
+            return self._handle_unmatched(previous, new)
 
         newest = max(pending.index(c) for c in matched)
         superseded = [c for c in pending[:newest] if c not in matched]
@@ -272,6 +324,7 @@ class EnetCommandTrackingMixin:
                 "Unattributed eNet state change (command request still in "
                 "flight)", previous, new, matched
             )
+            return HandledObservation(Outcome.MATCHED_UNATTRIBUTED)
         elif len(contexts) > 1 or None in contexts:
             self._publish_unattributed(
                 "Ambiguous eNet state change, several commands match"
@@ -281,6 +334,7 @@ class EnetCommandTrackingMixin:
                 new,
                 matched,
             )
+            return HandledObservation(Outcome.MATCHED_UNATTRIBUTED)
         else:
             command = matched[-1]
             self.async_set_context(command.context)
@@ -293,6 +347,7 @@ class EnetCommandTrackingMixin:
                 context_fields(command.context),
                 (now - command.created) * 1000,
             )
+            return HandledObservation(Outcome.CONFIRMED, command)
 
     def _handle_unchanged(self, new: Observation) -> None:
         pending = self._pending_commands
@@ -312,17 +367,19 @@ class EnetCommandTrackingMixin:
                 return
         _LOGGER.debug("eNet state unchanged: %s state=%s", self._log_name(), new.label)
 
-    def _handle_unmatched(self, previous: Observation, new: Observation) -> None:
+    def _handle_unmatched(
+        self, previous: Observation, new: Observation
+    ) -> HandledObservation:
         pending = self._pending_commands
         # Replace any context still "recent" from an earlier service call so
         # this change cannot inherit it.
         self.async_set_context(Context())
-        progressing = False
+        progressing: list[PendingCommand] = []
         for command in list(pending):
             # In-flight commands are judged like accepted ones: a contradicted
             # request must not become attributable once the server accepts it.
             if command.in_progress(previous.raw, new.raw):
-                progressing = True
+                progressing.append(command)
             else:
                 # Contradicted: keeping it could attribute a later change.
                 pending.remove(command)
@@ -342,14 +399,15 @@ class EnetCommandTrackingMixin:
                 previous.label,
                 new.label,
             )
-        else:
-            _LOGGER.info(
-                "Unsolicited eNet state change: %s previous_state=%s "
-                "new_state=%s origin=unknown",
-                self._log_name(),
-                previous.label,
-                new.label,
-            )
+            return HandledObservation(Outcome.PROGRESS, candidates=progressing)
+        _LOGGER.info(
+            "Unsolicited eNet state change: %s previous_state=%s "
+            "new_state=%s origin=unknown",
+            self._log_name(),
+            previous.label,
+            new.label,
+        )
+        return HandledObservation(Outcome.UNSOLICITED)
 
     def _publish_unattributed(
         self,

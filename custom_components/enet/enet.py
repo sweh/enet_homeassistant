@@ -96,6 +96,7 @@ class EnetClient:
         self._last_stream_ok = None  # monotonic time of the last valid response
         self._stream_generation = 0  # login generation of that response
         self._events_task = None
+        self._stream_listeners = []  # called when push can no longer be trusted
         self._login_lock = asyncio.Lock()
         self._long_poll_timeout = LONG_POLL_TIMEOUT
 
@@ -220,6 +221,7 @@ class EnetClient:
         # once setClientRole succeeded; a failure leaves it incomplete.
         self._login_generation += 1
         self._login_complete = False
+        self._notify_stream_lost()  # events of the old session are obsolete
         params = dict(userName=self.user, userPassword=self.passwd)
         await self._do_request(URL_MANAGEMENT, "userLogin", params)
         await self._do_request(
@@ -256,6 +258,30 @@ class EnetClient:
                 self._subscriptions.pop(function_uid, None)
 
         return unsubscribe
+
+    def async_add_stream_listener(self, callback):
+        """Call ``callback()`` whenever the event stream stops being trustworthy.
+
+        That is: the stream failed or was stopped, the login session changed,
+        or the stream recovered after an outage (events of the gap are lost).
+        Returns a function that removes the listener.
+        """
+        self._stream_listeners.append(callback)
+
+        def remove():
+            if callback in self._stream_listeners:
+                self._stream_listeners.remove(callback)
+
+        return remove
+
+    def _notify_stream_lost(self):
+        for listener in list(self._stream_listeners):
+            try:
+                listener()
+            except Exception as err:  # noqa: BLE001 - never break the stream
+                log.warning(
+                    "Error in eNet stream listener: %s", self._safe_error(err)
+                )
 
     def push_since(self, function_uid):
         """Monotonic time at which events for this function became active.
@@ -314,6 +340,7 @@ class EnetClient:
         self._last_stream_ok = None
         self._stream_epoch = None
         self._registered.clear()
+        self._notify_stream_lost()
 
     def _safe_error(self, err):
         """Describe an exception without credentials, tokens or cookies."""
@@ -431,6 +458,7 @@ class EnetClient:
             or now - self._last_stream_ok > STREAM_MAX_AGE
         ):
             self._stream_epoch = now  # recovered: demand a fresh state read
+            self._notify_stream_lost()  # events of the gap may be missing
         self._last_stream_ok = now
         self._stream_generation = generation
         self._dispatch_events({"events": events})

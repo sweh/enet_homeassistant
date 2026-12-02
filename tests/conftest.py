@@ -76,6 +76,7 @@ class FakeClient:
         self.subs = {}
         self.push_on = False  # tests switch push mode on explicitly
         self.push_since_ts = 0.0  # when events became active (monotonic)
+        self.stream_listeners = []
 
     async def simple_login(self):
         return None
@@ -89,6 +90,15 @@ class FakeClient:
     def async_subscribe(self, function_uid, callback):
         self.subs.setdefault(function_uid, []).append(callback)
         return lambda: self.subs[function_uid].remove(callback)
+
+    def async_add_stream_listener(self, callback):
+        self.stream_listeners.append(callback)
+        return lambda: self.stream_listeners.remove(callback)
+
+    def lose_stream(self):
+        """The stream failed or the session changed (as the real client reports)."""
+        for callback in list(self.stream_listeners):
+            callback()
 
     def push_active(self, function_uid):
         return self.push_on
