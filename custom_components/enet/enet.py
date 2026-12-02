@@ -573,6 +573,7 @@ known_actuators = [
     "DVT_S2A1",
     "DVT_SA1M",
     "DVT_SJA1",
+    "DVT_UP1A",  # eNet operating top unit 5492/5493 combined with a switch insert (CT_1F0B)
     "DVT_UP1AV",  # Gira blind actuator 5495xx
     "DVT_SA1R",  # 1 channel switch actuator rail mount
     "DVT_SA1Z",  # 1 channel switch actuator intermediate plug 5448 02
@@ -606,7 +607,6 @@ known_sensors = [
     "DVT_WS1BJF50C",
     "DVT_WS1BJF50L",
     "DVT_HS1T",
-    "DVT_UP1A",  # eNet short-stroke button (operating top unit) 5492/5493
     "DVT_ES1M",  # energy sensor 1 channel mini 5471 00
     "DVT_ES1Z",  # energy sensor 1 channel intermediate plug
     "DVT_ES4R",  # energy sensor 4 channel rail mount

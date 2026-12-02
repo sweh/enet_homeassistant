@@ -42,7 +42,7 @@ async def async_setup_entry(
 
         for channel in device.channels:
             # Dimmers and switches
-            if channel.channel_type in ("CT_1F01", "CT_1F02", "CT_1F05", "CT_1F08", "CT_1F09"):
+            if channel.channel_type in ("CT_1F01", "CT_1F02", "CT_1F05", "CT_1F08", "CT_1F09", "CT_1F0B"):
                 location = device.location.split(":")[-1]
                 is_dimmable = channel.has_brightness
                 entities.append(
